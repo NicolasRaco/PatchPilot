@@ -1,4 +1,4 @@
-"""T-04 bad-patch library: model replies the Validator must reject, plus one it must accept.
+"""T-04 bad-patch library: model replies that must fail the Validator, plus one that must pass.
 
 Every patch targets sample_repo/shipping.py::shipping_cost (CC 12, 100% branch coverage).
 Each bad patch is written to fail exactly one check, so the test can assert the reason.

@@ -9,8 +9,8 @@ Five stages, run in order on a target repository:
 1. **Analyzer** measures every function: complexity, size, test coverage.
 2. **Prioritizer** picks the functions worth refactoring and writes one *issue record* per function.
 3. **Context Builder + LLM Client** send the function to GPT and get back one *patch*.
-4. **Validator** runs the patch on an isolated copy of the repo. It is kept only if the code parses, every previously passing test still passes, and complexity did not go up. A rejected patch's error goes back to GPT for a retry.
-5. **Reporter** writes a diff and a Markdown report for each accepted patch.
+4. **Validator** runs the patch on an isolated copy of the repo, in a container with no network. A patch passes only if the code parses, every previously passing test still passes, and complexity (the function plus any helpers it adds) did not go up. A failed patch's error goes back to GPT for a retry. Passing is not proof the change is correct; the developer decides.
+5. **Reporter** writes a diff and a Markdown report for each patch that passed, including the Validator's summary (CC measured by radon, and the reminder that tests are not proof).
 
 The issue record and the patch are the only data passed between stages. Both are defined in `src/patchpilot/schemas.py`.
 
@@ -36,9 +36,21 @@ The Validator runs patched code in a Docker container with no network (NF-05). B
 docker build -t patchpilot-validator:0.1 -f docker/Dockerfile.validator docker
 ```
 
-Without the image, the Validator falls back to running pytest as a normal subprocess (`sandbox="local"`) and says so in its result. Both modes block socket connections, but only the container is a real sandbox, so use local mode for development only. On Windows, Docker Desktop must be running.
+Without Docker the Validator refuses to run; there is no silent fallback. `sandbox="local"` runs pytest directly on your machine and exists only for PatchPilot's own tests, which use our own patches. It removes API keys and other secrets from the environment, but model-written code could still read or delete your files, so never use it on GPT output. On Windows, Docker Desktop must be running.
 
-Rejection reasons: `invalid_patch`, `apply_failed`, `syntax_error` (FR-04.1), `tests_failed` (FR-04.2), `network_blocked` (NF-05), `timeout` (FR-09), `cc_increased` (FR-04.3), `sandbox_error`.
+Benchmark repos need their dependencies inside the container. Build an image per repo once (with network), then pass it as `image=`. If any dependency fails to install, the build stops with an error:
+
+```
+python -c "from patchpilot.validator import build_image; print(build_image('path/to/repo'))"
+```
+
+If a repo's tests need Linux tools, add them with `system_packages` (installed with apt, before the repo's Python dependencies). For example click's pager tests need `less`:
+
+```
+python -c "from patchpilot.validator import build_image; print(build_image('path/to/click', system_packages=['less']))"
+```
+
+A passed patch has reason `passed`. Failure reasons: `invalid_patch`, `apply_failed`, `syntax_error` (FR-04.1), `tests_failed` (FR-04.2), `network_blocked` (NF-05), `timeout` (FR-09), `cc_increased` (FR-04.3), `sandbox_error`.
 
 ## Tests
 
@@ -56,7 +68,7 @@ CI runs both on Windows and Ubuntu for every push and pull request. A second CI 
 | `src/patchpilot/schemas.py` | The two data contracts: issue record and model patch reply. Every stage depends on them, so change only by pull request. |
 | `src/patchpilot/analyzer.py` | Analyzer: runs the target's tests under coverage.py and measures every function with radon. One issue record per function. |
 | `src/patchpilot/prioritizer.py` | Prioritizer: keeps the issues that meet FR-02. Try it: `python -m patchpilot.prioritizer sample_repo` |
-| `src/patchpilot/validator.py` | Validator (F4): applies one patch to an isolated copy, runs the tests with no network, re-measures CC, and returns accept or reject with a reason. Try it: `python -m patchpilot.validator sample_repo shipping.py::shipping_cost patch.json` |
+| `src/patchpilot/validator.py` | Validator (F4): applies one patch to an isolated copy, runs the tests with no network, re-measures CC (function plus helpers), and returns passed or failed with a reason and a summary for the report. Try it: `python -m patchpilot.validator sample_repo shipping.py::shipping_cost patch.json` |
 | `docker/Dockerfile.validator` | The container the Validator runs patched code in (NF-05). |
 | `sample_repo/` | A small target repo with planted cases for testing the pipeline (see below). It has its own `pytest.ini`. |
 | `tests/bad_patches.py` | T-04 bad-patch library: syntax error, broken test, higher CC, infinite loop, network call, plus one correct patch. |
@@ -89,14 +101,14 @@ The IDs come from the team's design document (the project Blueprint). Only the o
 | FR-02.1 | Select only functions with CC of at least 11, highest first. |
 | FR-02.2 | Never select a function unless its tests cover at least 80% of its branches. |
 | FR-03 | The LLM Client returns exactly one patch per request, matching the patch schema. |
-| FR-04 | The Validator accepts a patch only if FR-04.1 to FR-04.3 all hold. |
+| FR-04 | A patch passes the Validator only if FR-04.1 to FR-04.3 all hold. |
 | FR-04.1 | The patched module parses as valid Python. |
 | FR-04.2 | Every test that passed before the patch still passes. |
-| FR-04.3 | The patched function's CC does not exceed its original CC. |
+| FR-04.3 | The total CC of everything the patch inserts (the function, its helpers, and any nested functions or classes) does not exceed the original function's. |
 | FR-05 | On rejection, the error output goes back to the model, up to the retry limit. |
 | FR-07 | The agent never writes to the original repository. |
 | FR-09 | A test run longer than max(3 x baseline, 60 s) is killed and the patch rejected. |
-| IF-01 | For each accepted patch, output one diff and one Markdown report. |
+| IF-01 | For each patch that passed, output one diff and one Markdown report. |
 | IF-03 | The Analyzer emits issue records that validate against the issue schema. |
 | IF-04 | The LLM Client requests strict JSON replies and validates each one before use. |
 | IF-05 | The Validator reads test outcomes from pytest's exit code and JUnit XML report. |
@@ -105,7 +117,7 @@ The IDs come from the team's design document (the project Blueprint). Only the o
 | NF-05 | Patched code runs in a container with no network access. |
 | T-01 | Test: the Analyzer finds every function and its CC matches a hand count. |
 | T-02 | Test: complex but untested functions are not selected, and the order matches CC. |
-| T-04 | Test: every planted bad patch is rejected for the right reason; a correct patch is accepted. |
+| T-04 | Test: every planted bad patch fails for the right reason; a correct patch passes. |
 | T-11 | Test: every file of the original repo has the same hash before and after a run. |
 
 ## Workflow
